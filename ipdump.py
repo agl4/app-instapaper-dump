@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import mimetypes
@@ -15,11 +16,12 @@ import sys
 import time
 import unicodedata
 import urllib.request
+import xml.etree.ElementTree as ET
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 from instapaper import Instapaper
@@ -57,6 +59,7 @@ create table if not exists content(bookmark_id integer primary key, json text, f
 create table if not exists folders(id integer primary key, json text not null);
 create table if not exists images(url text primary key, file text, error text);
 create table if not exists state(key text primary key, value);
+create table if not exists enex(key text primary key, json text not null);
 """
 # liked first, then newest saved
 PRIORITY = "order by json_extract(b.json, '$.liked') desc, json_extract(b.json, '$.time') desc"
@@ -140,7 +143,7 @@ def atomic_write(path: Path, payload: bytes):
     os.replace(tmp, path)
 
 
-def sync(db, data: Path, client, throttle: Throttle, max_articles=200, full=False):
+def sync(db, data: Path, client, throttle: Throttle, max_articles=200, full=False, enex=None):
     # Every page/article/image is its own transaction, so Ctrl-C loses at most the item in flight.
     counts = Counter()
     meta_error = None
@@ -153,6 +156,11 @@ def sync(db, data: Path, client, throttle: Throttle, max_articles=200, full=Fals
             meta_error = e
             log(f"Bookmarks: stopped ({e}), downloading from the links already known")
         sync_missing_images(db, data, counts)
+        if enex:
+            index_enex(db, data, enex)
+            sync_enex_articles(db, counts)
+        else:
+            log("Evernote: skipped (no --enex, $IPDUMP_ENEX or ./enex)")
         sync_web_articles(db, data, max_articles, counts)
         if meta_error:  # the Instapaper pass would only hit the same problem
             raise meta_error
@@ -173,7 +181,7 @@ def summary(db, counts):
     ).fetchone()[0]
     log(
         f"Done: +{counts['new']} new, ~{counts['changed']} changed, -{counts['deleted']} deleted, "
-        f"{counts['articles']} articles from the web, {counts['api']} from Instapaper, {counts['images']} images "
+        f"{counts['enex']} from Evernote, {counts['articles']} articles from the web, {counts['api']} from Instapaper, {counts['images']} images "
         f"({left:,} articles remaining, {liked} liked, {waiting:,} waiting for Instapaper)"
     )
 
@@ -353,6 +361,102 @@ def store_content(db, bid, parsed, error):
 
 def _words(parsed):
     return ((parsed or {}).get("content") or {}).get("words") or 0
+
+
+def norm_url(url):
+    """Lookup key for a URL: 'https://www.Ex.com/a/?utm_source=x#f' -> 'ex.com/a'."""
+    # ponytail: only www. and utm_* are unified; add amp/mobile host rules if matches are missed
+    u = urlparse((url or "").strip())
+    host = u.netloc.lower().removeprefix("www.")
+    query = urlencode([(k, v) for k, vs in parse_qs(u.query).items() for v in vs if not k.startswith("utm_")])
+    return f"{host}{u.path.rstrip('/')}" + (f"?{query}" if query else "")
+
+
+def note_url(note, soup):
+    """The article URL of an Evernote note: source-url, else the first Instapaper email redirect's target."""
+    if url := note.findtext("note-attributes/source-url"):
+        return url
+    for a in soup.find_all("a", href=True):  # email.instapaper.com/c/<base64 of 'd=..&l=<url>&..'>
+        u = urlparse(a["href"])
+        if "instapaper" in u.netloc and u.path.startswith("/c/"):
+            try:
+                code = u.path[3:]
+                query = base64.urlsafe_b64decode(code + "=" * (-len(code) % 4)).decode()
+                return parse_qs(query)["l"][0]
+            except (ValueError, KeyError):
+                return None
+    return None
+
+
+def index_enex(db, data: Path, folder: Path):
+    """Read Evernote exports into the enex table (by URL and by title) and their images into the cache.
+
+    Each file is parsed once; a changed file (size or mtime) is read again.
+    """
+    for path in sorted(Path(folder).expanduser().glob("*.enex")):
+        stat = path.stat()
+        stamp = f"{stat.st_size}:{stat.st_mtime_ns}"
+        if get(db, f"enex:{path.name}") == stamp:
+            continue
+        notes = images = 0
+        with db:  # one transaction per file: an interrupted file is read again next time
+            for _, note in ET.iterparse(path):
+                if note.tag != "note":
+                    continue
+                content = note.findtext("content") or ""
+                soup = BeautifulSoup(content[content.find("<en-note"):], "html.parser")
+                root = soup.find("en-note") or soup
+                words = len(root.get_text(" ").split())
+                if words >= MIN_WORDS:  # shorter is a link note, not an article
+                    for tag in root.find_all(["en-todo", "en-crypt"]):
+                        tag.decompose()
+                    for media in root.find_all("en-media"):
+                        media.name, media.attrs = "img", {"src": f"enex:{media.get('hash')}", "alt": media.get("alt", "")}
+                    for res in note.findall("resource"):
+                        images += store_enex_resource(db, data, res)
+                    parsed = {"metadata": {"author": {"name": None}, "pubtime": None},
+                              "content": {"body": root.decode_contents().strip(), "images": [], "words": words},
+                              "source": "enex"}
+                    payload = json.dumps(parsed)
+                    # ponytail: the last note with a URL or title wins; duplicates are usually the same article
+                    if url := note_url(note, root):
+                        db.execute("insert or replace into enex values (?, ?)", (f"url:{norm_url(url)}", payload))
+                    if note.findtext("title"):
+                        db.execute("insert or replace into enex values (?, ?)", (f"title:{safe(note.findtext('title'), 200)}", payload))
+                    notes += 1
+                note.clear()
+            put(db, **{f"enex:{path.name}": stamp})
+        log(f"Evernote: {path.name}: {notes} articles, {images} images")
+
+
+def store_enex_resource(db, data, res):
+    """Write one embedded file to the image cache as <md5>.<ext>, known as 'enex:<md5>'. Returns 1 if new."""
+    body = base64.b64decode(res.findtext("data") or "")
+    md5 = hashlib.md5(body).hexdigest()  # what <en-media hash> refers to
+    if db.execute("select 1 from images where url = ?", (f"enex:{md5}",)).fetchone():
+        return 0
+    name = md5 + (mimetypes.guess_extension(res.findtext("mime") or "") or ".bin")
+    path = image_path(data, name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(path, body)
+    db.execute("insert into images values (?, ?, null)", (f"enex:{md5}", name))
+    return 1
+
+
+def sync_enex_articles(db, counts):
+    """Take articles from the Evernote index, by URL then by title, for bookmarks without text or with a web stub."""
+    sql = (
+        "select b.id, b.json from bookmarks b left join content c on c.bookmark_id = b.id"
+        " where b.deleted_at is null and (c.bookmark_id is null or c.error like 'web:%')"
+    )
+    for bid, bj in db.execute(sql).fetchall():
+        b = json.loads(bj)
+        keys = [f"url:{norm_url(b['url'])}"] * bool(b.get("url")) + [f"title:{safe(b['title'], 200)}"] * bool(b.get("title"))
+        row = next((r for k in keys if (r := db.execute("select json from enex where key = ?", (k,)).fetchone())), None)
+        if row:
+            store_content(db, bid, json.loads(row[0]), None)
+            counts["enex"] += 1
+    log(f"Evernote: {counts['enex']} articles taken from the exports")
 
 
 def sync_web_articles(db, data, max_articles, counts):
@@ -664,6 +768,8 @@ def main(argv=None):
     s = sub.add_parser("sync", parents=[common], help="incremental sync (needs INSTAPAPER_TOKEN)")
     s.add_argument("--max-articles", type=int, default=200, help="articles per run for each of web and Instapaper, 0 = all")
     s.add_argument("--delay", type=float, nargs=2, default=(1.0, 6.0), metavar=("LO", "HI"), help="seconds between Instapaper API calls (web pages always wait 1-3 s, images 50-250 ms)")
+    s.add_argument("--enex", type=Path, default=os.environ.get("IPDUMP_ENEX") or (Path("enex") if Path("enex").is_dir() else None),
+                   help="folder of Evernote .enex exports, tried before the web (default $IPDUMP_ENEX, else ./enex if present)")
     s.add_argument("--full-import", action="store_true", help="also read every list, for bookmarks the change feed doesn't have; many API calls, weekly is plenty")
     e = sub.add_parser("export", parents=[common], help="write Markdown files")
     e.add_argument("--out", type=Path, default=Path("export"))
@@ -674,7 +780,7 @@ def main(argv=None):
         if args.cmd == "sync":
             token = os.environ.get("INSTAPAPER_TOKEN") or parser.error("set INSTAPAPER_TOKEN")
             throttle = Throttle(tuple(args.delay))
-            sync(db, args.data, Instapaper(token, transport=throttle), throttle, args.max_articles, args.full_import)
+            sync(db, args.data, Instapaper(token, transport=throttle), throttle, args.max_articles, args.full_import, args.enex)
         else:
             export(db, args.data, args.out)
     except KeyboardInterrupt:

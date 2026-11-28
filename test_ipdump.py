@@ -498,3 +498,47 @@ def test_fetch_image_waits(tmp_path, monkeypatch):
     monkeypatch.setattr(ipdump.urllib.request, "urlopen", lambda *a, **kw: fake_response("image/png", b"png"))
     ipdump.fetch_image(tmp_path, "https://ex.com/a.png")
     assert len(sleeps) == 1 and 0.05 <= sleeps[0] <= 0.25
+
+
+def test_enex_first_then_web(env, capsys):
+    import base64, hashlib
+    db, run, _, tmp = env
+    png = b"\x89PNG fake"
+    md5 = hashlib.md5(png).hexdigest()
+    long = " word" * 200
+    redirect = "http://email.instapaper.com/c/" + base64.urlsafe_b64encode(
+        b"d=x&l=http%3A%2F%2Fwww.ex.com%2F2%2F%3Futm_source%3Dx&r=y").decode().rstrip("=")
+
+    def note(title, body, url=None):
+        attrs = f"<source-url>{url}</source-url>" if url else ""
+        return (f"<note><title>{title}</title><note-attributes>{attrs}</note-attributes><content><![CDATA["
+                f'<?xml version="1.0"?><!DOCTYPE en-note SYSTEM "x"><en-note>{body}</en-note>]]></content>')
+
+    enex = tmp / "evernote"
+    enex.mkdir()
+    (enex / "a.enex").write_text(
+        "<en-export>"
+        + note("One", f'<p>{long}<en-media hash="{md5}" type="image/png"/></p>', "https://ex.com/1") +
+        f"<resource><data encoding=\"base64\">{base64.b64encode(png).decode()}</data><mime>image/png</mime></resource></note>"
+        + note("Two", f'<div><a href="{redirect}">ex.com</a></div><p>{long}</p>') + "</note>"
+        + note("Third title", f"<p>{long}</p>") + "</note>"
+        + note("Four", "<p>just a link</p>", "https://ex.com/4") + "</note>"
+        + "</en-export>")
+    api = FakeAPI([bm(1, "One"), bm(2, "Two"), bm(3, "Third title"), bm(4, "Four")])
+    c = run(api, enex=enex)
+    assert (c["enex"], c["articles"]) == (3, 1)
+    sources = dict(db.execute("select bookmark_id, json_extract(json, '$.source') from content"))
+    assert sources == {1: "enex", 2: "enex", 3: "enex", 4: "web"}
+    assert ipdump.image_path(tmp / "data", f"{md5}.png").read_bytes() == png
+
+    ipdump.export(db, tmp / "data", tmp / "export")
+    md = (tmp / "export/home/2014/2014-03-01t10-22-00_one.md").read_text()
+    assert f"{md5}.png" in md and (tmp / f"export/home/2014/2014-03-01t10-22-00_one_files/{md5}.png").exists()
+
+    capsys.readouterr()
+    run(FakeAPI([]), enex=enex)
+    assert "a.enex" not in capsys.readouterr().out  # unchanged file isn't parsed again
+
+    ipdump.store_content(db, 3, {"source": "web", "words": 10}, "web: too short")
+    assert run(FakeAPI([]), enex=enex)["enex"] == 1  # a web stub is replaced by the Evernote copy
+    assert db.execute("select json_extract(json, '$.source'), error from content where bookmark_id = 3").fetchone() == ("enex", None)

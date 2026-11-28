@@ -67,6 +67,7 @@ developer who registered the application reads their own account), per the
 uv run ipdump sync                    # metadata + up to 200 web articles + up to 200 from Instapaper
 uv run ipdump sync --max-articles 0   # no cap; a huge archive can take many hours
 uv run ipdump sync --full-import      # also read every list, for bookmarks older than the change feed
+uv run ipdump sync --enex ~/Backups/evernote  # take articles from Evernote exports first
 uv run ipdump export                  # Markdown into ./export
 uv run ipdump export --out ~/Notes/instapaper
 ```
@@ -83,6 +84,11 @@ the first run if you want the whole account, then weekly at most. If it gets rat
 Repeat `export` runs only write files that changed. The
 export never deletes anything, so to drop articles you deleted, unliked or moved, delete the
 export directory and export again.
+
+`--enex DIR` (or `IPDUMP_ENEX=DIR`, else `./enex` if it exists) points at a folder of Evernote `.enex` exports. Articles found
+there, by URL or else by exact title, are used before the web or Instapaper is tried, and their embedded
+images go into the image cache. Each file is read once (about a minute per GB); a changed file is read again.
+Notes under 150 words (link notes) are ignored.
 
 Data lives in `~/.local/share/ipdump/` (`instapaper.db` and `images/`); override with `--data DIR`.
 `--delay LO HI` changes the wait between Instapaper API calls; web pages always wait 1–3 s and images 50–250 ms.

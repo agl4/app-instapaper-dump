@@ -72,6 +72,13 @@ the SDK raises the typed error.
    skew) and refresh `folders`.
    An `InstapaperError` here doesn't stop the web pass, which runs on the links already known. The
    Instapaper pass is skipped and sync exits 1 afterwards.
+1b. **Article text from Evernote (only with `--enex DIR`, default `$IPDUMP_ENEX`).** Each `*.enex` file is
+   streamed once into `enex(key PK, json)` (state `enex:<file> = size:mtime`; one transaction per file).
+   Notes of at least 150 words are stored in the parse-response shape with `"source": "enex"`, keyed
+   `url:<norm_url>` (from `source-url`, else the `l=` target of the first Instapaper email redirect link)
+   and `title:<safe(title)>`. `<en-media hash>` becomes `<img src="enex:<md5>">` and each `<resource>` is
+   written to the image cache as `<md5>.<ext>` with an `images` row for `enex:<md5>`, so export needs no
+   special case. Bookmarks without content, or with a `web:` stub, are then matched by URL, then title, with no cap.
 2. **Article text from the web.** Process bookmarks that have no content and aren't deleted, **liked first**,
    then newest first (`ORDER BY liked DESC, time DESC` on the stored JSON). Liked articles are the
    most important ones, so they become complete and exportable before the rest of the backlog.
